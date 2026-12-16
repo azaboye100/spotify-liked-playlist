@@ -71,6 +71,11 @@ app.get("/callback", async (req, res) => {
     let offset = 0;
     const allTracks: string[] = [];
 
+    // Stores every unique Spotify track URI
+const seenTracks = new Set<string>();
+
+let duplicatesSkipped = 0;
+
     while (true) {
       const data = await spotifyFetch(
         `/me/tracks?limit=50&offset=${offset}`
@@ -80,13 +85,30 @@ app.get("/callback", async (req, res) => {
 
       if (items.length === 0) break;
 
-      allTracks.push(
-        ...items
-          .map((item: any) => item.track?.uri)
-          .filter((uri: unknown): uri is string =>
-            typeof uri === "string"
-          )
-      );
+     for (const item of items) {
+  const trackUri = item.track?.uri;
+
+  // Skip tracks without valid Spotify URIs
+  if (
+    typeof trackUri !== "string" ||
+    !trackUri.startsWith("spotify:track:")
+  ) {
+    continue;
+  }
+
+  // Check whether the track was already encountered
+  if (seenTracks.has(trackUri)) {
+    duplicatesSkipped++;
+    console.log(`Duplicate skipped: ${item.track.name}`);
+    continue;
+  }
+
+  // Record the track so it cannot be added again
+  seenTracks.add(trackUri);
+
+  // Add only unique tracks
+  allTracks.push(trackUri);
+}
 
       console.log(`Retrieved ${allTracks.length} songs`);
 
@@ -157,11 +179,15 @@ for (
 
     // Step 5: Display success message
    console.log("All playlists created successfully!");
-
+console.log(`Unique songs: ${allTracks.length}`);
+console.log(`Duplicates skipped: ${duplicatesSkipped}`);
+console.log(`Playlists created: ${createdPlaylists.length}`);
 res.send(`
-  <h1>Success!</h1>
-  <p>Processed ${allTracks.length} liked songs.</p>
-  <p>Created ${createdPlaylists.length} playlists.</p>
+  <h1>Spotify Playlist Import Complete!</h1>
+
+  <p>Unique songs added: ${allTracks.length}</p>
+  <p>Duplicates skipped: ${duplicatesSkipped}</p>
+  <p>Playlists created: ${createdPlaylists.length}</p>
 
   <ul>
     ${createdPlaylists.map(p => `
