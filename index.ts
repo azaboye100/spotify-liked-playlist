@@ -1,12 +1,11 @@
 import express from "express";
 import SpotifyWebApi from "spotify-web-api-node";
 import dotenv from "dotenv";
+import { randomBytes } from "node:crypto";
 
 dotenv.config();
 
-console.log("CLIENT ID:", process.env.SPOTIFY_CLIENT_ID);
-console.log("REDIRECT URI:", process.env.SPOTIFY_REDIRECT_URI);
-
+// Spotify API configuration
 const spotifyApi = new SpotifyWebApi({
   clientId: process.env.SPOTIFY_CLIENT_ID,
   clientSecret: process.env.SPOTIFY_CLIENT_SECRET,
@@ -18,34 +17,96 @@ const app = express();
 const scopes = [
   "user-library-read",
   "playlist-modify-private",
-  "playlist-modify-public",
 ];
 
+// Store authorization state temporarily
+const pendingStates = new Set<string>();
+
+// Normalize text for duplicate comparison
+function normalizeText(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize("NFKC")
+    .trim()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// Generate unique song key using title and artists
+function getSongKey(track: any): string {
+  const title = normalizeText(track.name);
+
+  const artists = track.artists
+    .map((artist: any) => normalizeText(artist.name))
+    .sort()
+    .join("|");
+
+  return `${title}|${artists}`;
+}
+
+// Spotify login route
 app.get("/", (_, res) => {
-  res.redirect(
-    spotifyApi.createAuthorizeURL(scopes, "state123")
+  const state = randomBytes(16).toString("hex");
+
+  pendingStates.add(state);
+
+  const authUrl = spotifyApi.createAuthorizeURL(
+    scopes,
+    state
   );
+
+  res.redirect(authUrl);
 });
 
+// Spotify callback
 app.get("/callback", async (req, res) => {
   try {
     const code = req.query.code;
+    const state = req.query.state;
 
-    if (typeof code !== "string") {
-      return res.status(400).send("Authorization code missing");
+    if (
+      typeof state !== "string" ||
+      !pendingStates.delete(state)
+    ) {
+      return res.status(400).send("Invalid authorization state.");
     }
 
-    // Step 1: Exchange authorization code for access token
-    const tokenData = await spotifyApi.authorizationCodeGrant(code);
+    if (typeof code !== "string") {
+      return res.status(400).send("Authorization code missing.");
+    }
 
-    const accessToken = tokenData.body.access_token;
+    // STEP 1: Authenticate
+    const tokenData =
+      await spotifyApi.authorizationCodeGrant(code);
+
+    let accessToken = tokenData.body.access_token;
+    let expiresAt =
+      Date.now() + tokenData.body.expires_in * 1000;
 
     spotifyApi.setAccessToken(accessToken);
+    spotifyApi.setRefreshToken(
+      tokenData.body.refresh_token
+    );
 
     console.log("Spotify authentication successful!");
 
-    // Helper for calling Spotify's current Web API
-    async function spotifyFetch(path: string, options: RequestInit = {}) {
+    // Spotify API helper
+    async function spotifyFetch(
+      path: string,
+      options: RequestInit = {}
+    ): Promise<any> {
+      // Refresh expired access tokens when necessary
+      if (Date.now() >= expiresAt - 60000) {
+        const refreshed =
+          await spotifyApi.refreshAccessToken();
+
+        accessToken = refreshed.body.access_token;
+        expiresAt =
+          Date.now() + refreshed.body.expires_in * 1000;
+        spotifyApi.setAccessToken(accessToken);
+      }
+
       const response = await fetch(
         `https://api.spotify.com/v1${path}`,
         {
@@ -60,21 +121,26 @@ app.get("/callback", async (req, res) => {
 
       if (!response.ok) {
         throw new Error(
-          `Spotify API error ${response.status}: ${await response.text()}`
+          `Spotify API error ${response.status}: ${
+            await response.text()
+          }`
         );
       }
 
       return response.json();
     }
 
-    // Step 2: Retrieve all liked songs
+    // STEP 2: Retrieve liked songs
     let offset = 0;
+
     const allTracks: string[] = [];
 
-    // Stores every unique Spotify track URI
-const seenTracks = new Set<string>();
+    // Store unique song title + artist combinations
+    const seenSongs = new Set<string>();
 
-let duplicatesSkipped = 0;
+    let duplicatesSkipped = 0;
+    let invalidTracksSkipped = 0;
+    let totalProcessed = 0;
 
     while (true) {
       const data = await spotifyFetch(
@@ -85,120 +151,160 @@ let duplicatesSkipped = 0;
 
       if (items.length === 0) break;
 
-     for (const item of items) {
-  const trackUri = item.track?.uri;
+      for (const item of items) {
+        totalProcessed++;
 
-  // Skip tracks without valid Spotify URIs
-  if (
-    typeof trackUri !== "string" ||
-    !trackUri.startsWith("spotify:track:")
-  ) {
-    continue;
-  }
+        const track = item.track;
 
-  // Check whether the track was already encountered
-  if (seenTracks.has(trackUri)) {
-    duplicatesSkipped++;
-    console.log(`Duplicate skipped: ${item.track.name}`);
-    continue;
-  }
+        // Skip invalid or unavailable tracks
+        if (
+          !track ||
+          typeof track.uri !== "string" ||
+          !track.uri.startsWith("spotify:track:") ||
+          !track.name ||
+          !Array.isArray(track.artists) ||
+          track.artists.length === 0
+        ) {
+          invalidTracksSkipped++;
+          continue;
+        }
 
-  // Record the track so it cannot be added again
-  seenTracks.add(trackUri);
+        // Generate normalized song identity
+        const songKey = getSongKey(track);
 
-  // Add only unique tracks
-  allTracks.push(trackUri);
-}
+        // Skip duplicate songs
+        if (seenSongs.has(songKey)) {
+          duplicatesSkipped++;
 
-      console.log(`Retrieved ${allTracks.length} songs`);
+          console.log(
+            `Duplicate skipped: ${track.name} - ${
+              track.artists
+                .map((a: any) => a.name)
+                .join(", ")
+            }`
+          );
 
+          continue;
+        }
+
+        seenSongs.add(songKey);
+
+        // Store unique track URI
+        allTracks.push(track.uri);
+      }
+
+      console.log(
+        `Processed: ${totalProcessed} | ` +
+        `Unique: ${allTracks.length} | ` +
+        `Duplicates: ${duplicatesSkipped}`
+      );
+
+      // Stop when there are no more pages
       if (!data.next) break;
 
-      offset += 50;
+      offset += items.length;
     }
 
+    // No valid songs found
     if (allTracks.length === 0) {
-      return res.send("No liked songs found.");
+      return res.send("No valid liked songs found.");
     }
 
-    // Step 3: Create a new playlist for every 100 songs
-const SONGS_PER_PLAYLIST = 100;
+    // STEP 3: Create playlists of 100 songs
+    const SONGS_PER_PLAYLIST = 100;
 
-let playlistNumber = 1;
-const createdPlaylists = [];
+    let playlistNumber = 1;
 
-for (
-  let i = 0;
-  i < allTracks.length;
-  i += SONGS_PER_PLAYLIST
-) {
-  // Get the next 100 songs
-  const batch = allTracks.slice(
-    i,
-    i + SONGS_PER_PLAYLIST
-  );
+    const createdPlaylists: {
+      name: string;
+      url: string;
+      count: number;
+    }[] = [];
 
-  // Create playlist name
-  const playlistName = `Liked Songs Part ${playlistNumber}`;
+    for (
+      let i = 0;
+      i < allTracks.length;
+      i += SONGS_PER_PLAYLIST
+    ) {
+      const batch = allTracks.slice(
+        i,
+        i + SONGS_PER_PLAYLIST
+      );
 
-  console.log(`Creating ${playlistName}...`);
+      const playlistName =
+        `Liked Songs Part ${playlistNumber}`;
 
-  // Create a new private playlist
-  const playlist = await spotifyFetch("/me/playlists", {
-    method: "POST",
-    body: JSON.stringify({
-      name: playlistName,
-      description: `Liked songs ${i + 1} to ${i + batch.length}`,
-      public: false,
-    }),
-  });
+      console.log(`Creating ${playlistName}...`);
 
-  console.log(`Created: ${playlist.name}`);
+      // Create private playlist
+      const playlist = await spotifyFetch(
+        "/me/playlists",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            name: playlistName,
+            description:
+              `Unique liked songs ${i + 1} to ${
+                i + batch.length
+              }`,
+            public: false,
+          }),
+        }
+      );
 
-  // Add the 100 songs to this playlist
-  await spotifyFetch(`/playlists/${playlist.id}/items`, {
-    method: "POST",
-    body: JSON.stringify({
-      uris: batch,
-    }),
-  });
+      // Add songs to playlist
+      await spotifyFetch(
+        `/playlists/${playlist.id}/items`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            uris: batch,
+          }),
+        }
+      );
 
-  console.log(
-    `Added ${batch.length} songs to ${playlistName}`
-  );
+      console.log(
+        `Added ${batch.length} songs to ${playlistName}`
+      );
 
-  // Store playlist information
-  createdPlaylists.push({
-    name: playlist.name,
-    url: playlist.external_urls.spotify,
-    count: batch.length,
-  });
+      createdPlaylists.push({
+        name: playlist.name,
+        url: playlist.external_urls.spotify,
+        count: batch.length,
+      });
 
-  playlistNumber++;
-}
+      playlistNumber++;
+    }
 
-    // Step 5: Display success message
-   console.log("All playlists created successfully!");
-console.log(`Unique songs: ${allTracks.length}`);
-console.log(`Duplicates skipped: ${duplicatesSkipped}`);
-console.log(`Playlists created: ${createdPlaylists.length}`);
-res.send(`
-  <h1>Spotify Playlist Import Complete!</h1>
+    // STEP 4: Display results
+    console.log("All playlists created successfully!");
+    console.log(`Total processed: ${totalProcessed}`);
+    console.log(`Unique songs: ${allTracks.length}`);
+    console.log(`Duplicates skipped: ${duplicatesSkipped}`);
+    console.log(`Invalid tracks: ${invalidTracksSkipped}`);
+    console.log(`Playlists created: ${createdPlaylists.length}`);
 
-  <p>Unique songs added: ${allTracks.length}</p>
-  <p>Duplicates skipped: ${duplicatesSkipped}</p>
-  <p>Playlists created: ${createdPlaylists.length}</p>
+    res.send(`
+      <h1>Spotify Playlist Import Complete!</h1>
 
-  <ul>
-    ${createdPlaylists.map(p => `
-      <li>
-        <a href="${p.url}" target="_blank">
-          ${p.name} (${p.count} songs)
-        </a>
-      </li>
-    `).join("")}
-  </ul>
-`);
+      <p>Total songs processed: ${totalProcessed}</p>
+      <p>Unique songs added: ${allTracks.length}</p>
+      <p>Duplicates skipped: ${duplicatesSkipped}</p>
+      <p>Invalid tracks skipped: ${invalidTracksSkipped}</p>
+      <p>Playlists created: ${createdPlaylists.length}</p>
+
+      <h2>Your Playlists</h2>
+
+      <ul>
+        ${createdPlaylists.map(p => `
+          <li>
+            <a href="${p.url}" target="_blank">
+              ${p.name} (${p.count} songs)
+            </a>
+          </li>
+        `).join("")}
+      </ul>
+    `);
 
   } catch (error) {
     console.error("Spotify Error:", error);
@@ -208,7 +314,8 @@ res.send(`
     );
   }
 });
-app.listen(3000, () => {
-  console.log("http://127.0.0.1:3000");
-});
 
+// Start Express server
+app.listen(3000, "127.0.0.1", () => {
+  console.log("Server running at http://127.0.0.1:3000");
+});
